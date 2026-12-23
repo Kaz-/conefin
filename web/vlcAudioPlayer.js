@@ -1,0 +1,391 @@
+// Adapted from jellyfin-desktop (GPL-2.0), https://github.com/jellyfin/jellyfin-desktop: mpv replaced with libvlc.
+(function() {
+let fadeTimeout;
+function fade(instance, elem, startingVolume) {
+    instance._isFadingOut = true;
+
+    // Need to record the starting volume on each pass rather than querying elem.volume
+    // This is due to iOS safari not allowing volume changes and always returning the system volume value
+    const newVolume = Math.max(0, startingVolume - 15);
+    console.debug('fading volume to ' + newVolume);
+    api.player.setVolume(newVolume);
+
+    if (newVolume <= 0) {
+        instance._isFadingOut = false;
+        return Promise.resolve();
+    }
+
+    return new Promise(function (resolve, reject) {
+        cancelFadeTimeout();
+        fadeTimeout = setTimeout(function () {
+            fade(instance, null, newVolume).then(resolve, reject);
+        }, 100);
+    });
+}
+
+function cancelFadeTimeout() {
+    const timeout = fadeTimeout;
+    if (timeout) {
+        clearTimeout(timeout);
+        fadeTimeout = null;
+    }
+}
+
+function clampVolume(val) {
+    return Math.min(100, Math.max(0, Math.round(val)));
+}
+
+class vlcAudioPlayer {
+    constructor({ events, appHost, appSettings, toast }) {
+        const self = this;
+
+        self.events = events;
+        self.appHost = appHost;
+        self.appSettings = appSettings;
+        self.toast = toast;
+
+        self.name = 'VLC Audio Player';
+        self.type = 'mediaplayer';
+        self.id = 'vlcaudioplayer';
+        self.syncPlayWrapAs = 'htmlaudioplayer';
+        self.useServerPlaybackInfoForAudio = true;
+
+        self._duration = undefined;
+        self._currentTime = undefined;
+        self._paused = false;
+        self._waiting = false;
+        self._volume = clampVolume(self.getSavedVolume() * 100);
+        self._playRate = 1;
+        self._hasConnection = false;
+        self._bufferedRanges = [];
+
+        self.play = (options) => {
+            self._started = false;
+            self._timeUpdated = false;
+            self._waiting = false;
+            self._currentTime = (options.playerStartPositionTicks || 0) / 10000;
+            self._duration = undefined;
+            self._bufferedRanges = [];
+
+            const player = window.api.player;
+            if (!self._hasConnection) {
+                self._hasConnection = true;
+                player.playing.connect(onPlaying);
+                player.positionUpdate.connect(onTimeUpdate);
+                player.finished.connect(onEnded);
+                player.updateDuration.connect(onDuration);
+                player.error.connect(onError);
+                player.paused.connect(onPause);
+                player.buffering.connect(onWaiting);
+                player.bufferedRangesUpdated.connect(onBufferedRangesUpdated);
+            }
+
+            return setCurrentSrc(options);
+        };
+
+        function setCurrentSrc(options) {
+            return new Promise((resolve) => {
+                const val = options.url;
+                self._currentSrc = val;
+
+                // Convert to seconds
+                const ms = (options.playerStartPositionTicks || 0) / 10000;
+                self._currentPlayOptions = options;
+
+                window.api.player.load(val,
+                    { startMilliseconds: ms, autoplay: true },
+                    {type: 'music', headers: {'User-Agent': jmpInfo.userAgent}, metadata: options.item, media: {}},
+                    1,
+                    -1,
+                    resolve);
+            });
+        }
+
+        self.onEndedInternal = () => {
+            const stopInfo = {
+                src: self._currentSrc
+            };
+
+            self.events.trigger(self, 'stopped', [stopInfo]);
+
+            self._currentTime = null;
+            self._currentSrc = null;
+            self._currentPlayOptions = null;
+        };
+
+        self.stop = (destroyPlayer) => {
+            cancelFadeTimeout();
+
+            const src = self._currentSrc;
+
+            if (src) {
+                if (!destroyPlayer) {
+                    self.pause();
+                    self.onEndedInternal();
+                    return Promise.resolve();
+                }
+
+                const originalVolume = self._volume;
+
+                return fade(self, null, self._volume).then(function () {
+                    self.pause();
+                    self.setVolume(originalVolume, false);
+
+                    self.onEndedInternal();
+                    self.destroy();
+                });
+            }
+            return Promise.resolve();
+        };
+
+        self.destroy = () => {
+            window.api.player.stop();
+
+            const player = window.api.player;
+            self._hasConnection = false;
+            self._waiting = false;
+            player.playing.disconnect(onPlaying);
+            player.positionUpdate.disconnect(onTimeUpdate);
+            player.finished.disconnect(onEnded);
+            self._duration = undefined;
+            player.updateDuration.disconnect(onDuration);
+            player.error.disconnect(onError);
+            player.paused.disconnect(onPause);
+            player.buffering.disconnect(onWaiting);
+            player.bufferedRangesUpdated.disconnect(onBufferedRangesUpdated);
+            self._bufferedRanges = [];
+        };
+
+        function onDuration(duration) {
+            self._duration = duration;
+        }
+
+        function onEnded() {
+            self.onEndedInternal();
+        }
+
+        function onTimeUpdate(time) {
+            // Don't trigger events after user stop
+            if (!self._isFadingOut) {
+                self._currentTime = time;
+                self.events.trigger(self, 'timeupdate');
+            }
+        }
+
+        function onPlaying() {
+            if (!self._started) {
+                self._started = true;
+
+                const volume = clampVolume(self.getSavedVolume() * 100);
+                self.setVolume(volume, volume != self._volume);
+                window.api.player.setMuted(!!self._muted);
+            }
+
+            self.setPlaybackRate(self.getPlaybackRate());
+
+            self._waiting = false;
+
+            if (self._paused) {
+                self._paused = false;
+                self.events.trigger(self, 'unpause');
+            }
+
+            self.events.trigger(self, 'playing');
+        }
+
+        function onPause() {
+            self._waiting = false;
+            self._paused = true;
+            self.events.trigger(self, 'pause');
+        }
+
+        function onWaiting() {
+            if (!self._waiting) {
+                self._waiting = true;
+                self.events.trigger(self, 'waiting');
+            }
+        }
+
+        function onBufferedRangesUpdated(ranges) {
+            self._bufferedRanges = ranges;
+        }
+
+        function onError(error) {
+            console.error(`media error: ${error}`);
+            self.toast(error);
+
+            self.events.trigger(self, 'error', [
+                {
+                    type: 'MEDIA_DECODE_ERROR'
+                }
+            ]);
+        }
+    }
+
+    getSavedVolume() {
+        return this.appSettings.get('volume') || 1;
+    }
+
+    currentSrc() {
+        return this._currentSrc;
+    }
+
+    canPlayMediaType(mediaType) {
+        return (mediaType || '').toLowerCase() === 'audio';
+    }
+
+    getDeviceProfile(item, options) {
+        if (this.appHost.getDeviceProfile) {
+            return this.appHost.getDeviceProfile(item, options);
+        }
+
+        return {};
+    }
+
+    currentTime(val) {
+        if (val != null) {
+            window.api.player.seekTo(val);
+            return;
+        }
+
+        return this._currentTime;
+    }
+
+    currentTimeAsync() {
+        return new Promise((resolve) => {
+            window.api.player.getPosition(resolve);
+        });
+    }
+
+    duration() {
+        if (this._duration) {
+            return this._duration;
+        }
+
+        return null;
+    }
+
+    seekable() {
+        return Boolean(this._duration);
+    }
+
+    getBufferedRanges() {
+        return this._bufferedRanges;
+    }
+
+    pause() {
+        window.api.player.pause();
+    }
+
+    // This is a retry after error
+    resume() {
+        this._paused = false;
+        window.api.player.play();
+    }
+
+    unpause() {
+        window.api.player.play();
+    }
+
+    paused() {
+        return this._paused;
+    }
+
+    setPlaybackRate(value) {
+        this._playRate = value;
+        window.api.player.setPlaybackRate(value * 1000);
+
+        if (window.api && window.api.player) {
+            window.api.player.notifyRateChange(value);
+        }
+    }
+
+    getPlaybackRate() {
+        return this._playRate;
+    }
+
+    getSupportedPlaybackRates() {
+        return [{
+            name: '0.5x',
+            id: 0.5
+        }, {
+            name: '0.75x',
+            id: 0.75
+        }, {
+            name: '1x',
+            id: 1.0
+        }, {
+            name: '1.25x',
+            id: 1.25
+        }, {
+            name: '1.5x',
+            id: 1.5
+        }, {
+            name: '1.75x',
+            id: 1.75
+        }, {
+            name: '2x',
+            id: 2.0
+        }];
+    }
+
+    saveVolume(value) {
+        if (value) {
+            this.appSettings.set('volume', value);
+        }
+    }
+
+    setVolume(val, save = true) {
+        val = Number(val);
+        if (!isNaN(val)) {
+            val = clampVolume(val);
+            this._volume = val;
+            if (save) {
+                this.saveVolume((val || 100) / 100);
+                this.events.trigger(this, 'volumechange');
+            }
+            window.api.player.setVolume(val);
+        }
+    }
+
+    getVolume() {
+        return clampVolume(this._volume ?? 100);
+    }
+
+    volumeUp() {
+        this.setVolume(Math.min(this.getVolume() + 2, 100));
+    }
+
+    volumeDown() {
+        this.setVolume(Math.max(this.getVolume() - 2, 0));
+    }
+
+    setMute(mute, triggerEvent = true) {
+        this._muted = mute;
+        window.api.player.setMuted(mute);
+        if (triggerEvent) {
+            this.events.trigger(this, 'volumechange');
+        }
+    }
+
+    isMuted() {
+        return this._muted;
+    }
+
+    supports(feature) {
+        if (!supportedFeatures) {
+            supportedFeatures = getSupportedFeatures();
+        }
+
+        return supportedFeatures.indexOf(feature) !== -1;
+    }
+}
+
+let supportedFeatures;
+
+function getSupportedFeatures() {
+    return ['PlaybackRate'];
+}
+
+window._vlcAudioPlayer = vlcAudioPlayer;
+})();

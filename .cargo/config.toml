@@ -1,0 +1,12 @@
+[build]
+target = "x86_64-pc-windows-msvc"
+
+# Links to the MSVC / Windows SDK libraries (see README).
+[target.x86_64-pc-windows-msvc]
+linker = "lld-link"
+rustflags = [
+  "-Ctarget-feature=+crt-static",
+  "-Lnative=winlibs/msvc",
+  "-Lnative=winlibs/um",
+  "-Lnative=winlibs/ucrt",
+]
