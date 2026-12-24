@@ -266,6 +266,18 @@
             this.onDuration = (duration) => {
                 this._duration = duration;
             };
+
+            /**
+             * Fullscreen entered during playback: left when going back to the menus.
+             * @private
+             * @type {boolean}
+             */
+            this._leaveFullscreen = false;
+            window.jmpInfo.settingsUpdate.push((section, data) => {
+                if (section === 'main' && 'fullscreen' in data) {
+                    this._leaveFullscreen = data.fullscreen && !!this._videoDialog;
+                }
+            });
         }
 
         currentSrc() {
@@ -532,6 +544,11 @@
 
         destroy() {
             this.removeMediaDialog();
+
+            if (this._leaveFullscreen) {
+                this._leaveFullscreen = false;
+                this.toggleFullscreen();
+            }
 
             const player = window.api.player;
             this._hasConnection = false;
